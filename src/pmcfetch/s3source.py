@@ -33,6 +33,7 @@ from email.message import Message
 from typing import Callable
 
 from pmcfetch import __version__
+from pmcfetch.article import ArticleInfo
 from pmcfetch.pdf import is_pdf
 from pmcfetch.errors import DownloadError, HTTPStatusError, NotAPDFError, TransportError
 from pmcfetch.ids import normalize_pmcid
@@ -91,6 +92,21 @@ def _retry_after_seconds(headers: Message | None) -> float | None:
         return None
 
 
+def _error_body(exc: urllib.error.HTTPError) -> bytes:
+    """What NCBI says is wrong with a request it rejects.
+
+    Read for HTTP 400 only: nothing else needs it, and a busy server can take
+    until the timeout to finish sending one. NCBI repeats every id of the request
+    in it, so it runs to tens of kilobytes, and a cut-off one is not valid JSON.
+    """
+    if exc.code != 400:
+        return b""
+    try:
+        return exc.read(1 << 20)
+    except Exception:  # noqa: BLE001 - the status matters more than its explanation
+        return b""
+
+
 def _http_get(url: str, *, timeout: float) -> bytes:
     """Anonymous GET returning the body, with typed errors."""
     req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
@@ -98,7 +114,9 @@ def _http_get(url: str, *, timeout: float) -> bytes:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read()
     except urllib.error.HTTPError as exc:
-        raise HTTPStatusError(int(exc.code), retry_after=_retry_after_seconds(exc.headers)) from exc
+        raise HTTPStatusError(
+            int(exc.code), retry_after=_retry_after_seconds(exc.headers), body=_error_body(exc)
+        ) from exc
     except Exception as exc:  # noqa: BLE001 - socket/DNS/TLS
         raise TransportError(f"{exc.__class__.__name__}: {exc}") from exc
 
@@ -210,6 +228,10 @@ class S3OpenAccessClient:
                 f"{version.prefix} has no metadata object", pmcid=version.pmcid
             )
         return json.loads(self._get(url).decode("utf-8"))
+
+    def info(self, pmcid: str) -> ArticleInfo:
+        """:meth:`metadata` as an :class:`ArticleInfo`, with the publication year worked out."""
+        return ArticleInfo.from_metadata(self.metadata(pmcid))
 
     def fetch_pdf(self, pmcid: str) -> bytes:
         """PDF bytes for the latest version of *pmcid*."""

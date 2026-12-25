@@ -24,8 +24,17 @@ class DownloadError(PMCFetchError):
 class HTTPStatusError(DownloadError):
     """Server returned a non-200 status."""
 
-    def __init__(self, status_code: int, *, pmcid: str = "", retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        *,
+        pmcid: str = "",
+        retry_after: float | None = None,
+        body: bytes = b"",
+    ) -> None:
         self.status_code = int(status_code)
+        # The response to an HTTP 400, where NCBI says what it objected to.
+        self.body = body
         # Seconds the server asked us to wait (``Retry-After``), when it said.
         self.retry_after = retry_after
         # 429 and 5xx are worth another attempt; 403/404 are not.
@@ -52,7 +61,7 @@ class TransportError(DownloadError):
 
 
 class SearchError(PMCFetchError):
-    """NCBI rejected a search, or a search could not be completed."""
+    """NCBI rejected a search or an id lookup, or could not complete it."""
 
 
 __all__ = [

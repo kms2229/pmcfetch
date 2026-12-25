@@ -121,10 +121,12 @@ pmcfetch download --corpus /mnt/pmc/pdfs/failed.txt --out /mnt/pmc/pdfs --flat
 ## Terms of use
 
 PMC asks that systematic retrieval go through its sanctioned services rather than
-scraping article pages. The S3 bucket *is* that route, and it is the only one
-`pmcfetch` uses. The bucket README also asks
-that you acknowledge NLM as the source and not imply NLM endorsement — worth
-reading once at
+scraping article pages. The S3 bucket *is* that route, and every PDF `pmcfetch`
+downloads comes from it. Keyword search and lookups of PubMed ids, DOIs and titles
+go through NCBI's own services, so a firewall also has to allow
+`eutils.ncbi.nlm.nih.gov` and `pmc.ncbi.nlm.nih.gov` for those. The bucket README
+also asks that you acknowledge NLM as the source and not imply NLM endorsement —
+worth reading once at
 [`pmc-oa-opendata.s3.amazonaws.com/README.txt`](https://pmc-oa-opendata.s3.amazonaws.com/README.txt)
 before redistributing anything you build from it.
 

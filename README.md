@@ -10,10 +10,11 @@ pip install pmcfetch
 
 ## What it does
 
-**1. Download papers by id.** You already know which papers you want: list their
-PMC ids in a text file, one per line (like `PMC10007932`).
+**1. Download papers by id.** You already know which papers you want: give their
+PMC ids, PubMed ids or DOIs, or list them in a text file, one per line.
 
 ```bash
+pmcfetch download PMC10007932 PMID:26607972 10.1186/cc6800 --out pdfs/
 pmcfetch download --corpus ids.txt --out pdfs/
 ```
 
@@ -34,6 +35,21 @@ pmcfetch search "burn scar" --download all    # every match
 
 In a terminal, `pmcfetch search` asks how many to download right after showing
 the count, so steps 2 and 3 can happen in one go.
+
+Files are named by PMC id. Add `--name "{year} {title}"` to name them after the
+paper instead, or run `pmcfetch info` to see a paper's details first:
+
+```bash
+pmcfetch info 10.21037/jgo-23-76
+# PMC10007932
+#   title:     Drug-eluting bead transarterial chemoembolization could improve ...
+#   PMID:      36915464
+#   DOI:       10.21037/jgo-23-76
+#   year:      2023
+#   licence:   CC BY-NC-ND
+#   retracted: no
+#   PDF:       yes
+```
 
 ## Why
 
@@ -88,7 +104,26 @@ with S3OpenAccessClient() as c:
 ```
 
 `license_code` and `is_retracted` come free with every article — filter on licence
-terms and drop retracted papers before they reach your corpus.
+terms and drop retracted papers before they reach your corpus. PMC does not flag
+every retracted paper, so look for titles starting with "RETRACTED" as well.
+
+`c.info("10007932")` returns the same details as a typed `ArticleInfo`, with the
+publication year worked out from the citation.
+
+PubMed ids, DOIs and titles are looked up first, because the bucket only knows
+PMC ids. `load_records` makes no requests, so the lookup is its own step:
+
+```python
+from pmcfetch import FileNamer, IdResolver, S3OpenAccessClient, download_many, load_ids
+
+wanted = load_ids(["PMC10007932", "PMID:26607972", "10.1186/cc6800"])   # or load_records("ids.txt")
+found = IdResolver().resolve(wanted.entries())
+for miss in found.failures:
+    print(miss.id, miss.reason)
+
+with S3OpenAccessClient() as client:
+    report = download_many(found.records, "pdfs/", client=client, namer=FileNamer("{year} {title}"))
+```
 
 Keyword search — check the count first, then take as many as you want:
 
@@ -124,6 +159,16 @@ pmcfetch namespaces --corpus corpus.json
 # pull one namespace
 pmcfetch download --corpus corpus.json --out pdfs/ --namespace cardiology --workers 16
 
+# a file of bare PubMed ids, or of exact article titles
+pmcfetch download --corpus pmids.txt --id-type pmid --out pdfs/
+pmcfetch download --corpus titles.txt --id-type title --out pdfs/
+
+# name the files after the papers
+pmcfetch download --corpus ids.txt --out pdfs/ --name "{year} {title} [{pmid}]"
+
+# details of a few papers, as JSON
+pmcfetch info PMC10007932 PMID:26607972 --json
+
 # dry run, no requests
 pmcfetch download --corpus corpus.json --out pdfs/ --limit 20 --dry-run
 
@@ -131,9 +176,10 @@ pmcfetch download --corpus corpus.json --out pdfs/ --limit 20 --dry-run
 pmcfetch download --corpus pdfs/failed.txt --out pdfs/ --flat
 ```
 
-Exit code is `1` when any article failed, `0` otherwise — so a batch job fails
-loudly instead of silently producing a short corpus. Bad arguments or an
-unreadable corpus file exit `2`, and Ctrl-C exits `130`. With `--json`, stdout
+Exit code is `1` when any article failed or any id could not be found in PMC, `0`
+otherwise — so a batch job fails loudly instead of silently producing a short
+corpus. Bad arguments, an unreadable corpus file or one whose entries are all
+unusable exit `2`, and Ctrl-C exits `130`. With `--json`, stdout
 carries only the JSON summary and progress goes to stderr, so it pipes cleanly.
 
 S3 has no rate limit, so downloads are not paced by default and `--workers` can
@@ -159,8 +205,9 @@ Nothing in the library is platform-specific; those are examples.
 
 ## Corpus formats
 
-`load_records()` normalises keys (`10007932`, `pmc10007932`, `PMC10007932`) and
-accepts:
+`load_records()` normalises keys (`10007932`, `pmc10007932`, `PMC10007932`),
+recognises PubMed ids (`PMID:36915464`), DOIs (`10.21037/jgo-23-76`,
+`https://doi.org/...`) and titles marked `title:...`, and accepts:
 
 | Input | Shape |
 |---|---|
@@ -170,8 +217,13 @@ accepts:
 | plain array | `["PMC1", "2", ...]` |
 | `.txt` | newline-delimited ids, including pmcfetch's own failure logs |
 
-Keys that aren't PMC ids land in `LoadResult.skipped` rather than raising, so one
-bad key can't abort a 20k-article batch.
+Bare numbers are PMC ids. If yours are PubMed ids, say so with `--id-type pmid`,
+or `load_records(..., id_type="pmid")`. Otherwise you get different papers: the
+ones that have those numbers as PMC ids.
+
+PubMed ids, DOIs and titles land in `LoadResult.pending` until they are looked up.
+Keys that are no kind of id land in `LoadResult.skipped` rather than raising, so
+one bad key can't abort a 20k-article batch.
 
 ## Behaviour worth knowing
 
@@ -189,10 +241,30 @@ bad key can't abort a 20k-article batch.
   in flight finish.
 - **Namespaces become one folder name** — path separators are replaced, so a
   corpus file cannot write outside `--out`.
+- **Id lookups go through NCBI.** PubMed ids and DOIs use its
+  [ID Converter](https://pmc.ncbi.nlm.nih.gov/tools/id-converter-api/), 200 per
+  request. Titles are searched one at a time. Only an article with exactly that
+  title counts, apart from case and punctuation: part of a title, or one that
+  several articles share, fails rather than guessing, and the reason names the
+  closest articles. Ids with no copy in PMC go to the failure log with the reason.
+  A DOI containing a comma cannot be looked up.
+- **`--name` keeps every paper.** Characters that file systems reject are removed
+  and long titles are cut. If a different paper already has the name (many are
+  titled "Book Reviews"), the PMC id is added to it, even when two runs share a
+  folder. (Only disks without hard links, such as exFAT, need one run at a time.)
+  Existing files are matched to papers by the checksum in the bucket's metadata,
+  so each paper costs two small requests even when its PDF is already there.
+  Without `--name`, that costs none. A file that no longer matches, because you
+  edited it or PMC replaced the PDF, is left alone, and a fresh copy is saved with
+  the PMC id added. Files already saved as `PMC....pdf` are not renamed: they are
+  downloaded again under the new names.
+- **Some papers have no year.** The bucket gives author manuscripts only the date
+  PMC released them, so their year is `unknown` in `info` and `no-year` in names.
 - **Articles with no PDF** raise `PDFNotAvailableError`; ones outside the subset
   raise `ArticleNotInOASubsetError`. Both land in the failure log with a reason.
 - **Any object implementing `fetch_pdf(pmcid) -> bytes`** satisfies the
-  `PdfSource` protocol and works with `download_many`.
+  `PdfSource` protocol and works with `download_many`. Naming files with
+  `namer=` also needs `metadata(pmcid) -> dict`.
 - **Search counts only open-access articles** (`"open access"[filter]`), the
   ones the bucket holds. In a sample of 800 matches, 98% had an article PDF; the
   rest are licensed for XML and text only, and fail with `PDFNotAvailableError`
@@ -217,7 +289,8 @@ No network required — the S3 layer is exercised against scripted listings and
 responses: multi-version and paginated listings, supplementary-PDF
 disambiguation, 429 storms and `Retry-After`, 404s, truncated resumes, and
 concurrent and interrupted batches. Search runs against a scripted ESearch that
-enforces NCBI's per-query cap, so the id-range splitting is tested too.
+enforces NCBI's per-query cap, so the id-range splitting is tested too, and id
+lookups against a scripted ID Converter with the real one's limits.
 
 ## Attribution
 

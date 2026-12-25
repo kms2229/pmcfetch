@@ -121,22 +121,33 @@ class PMCSearch:
         self._sleep = sleep
 
     def _esearch(self, term: str, *, retmax: int, sort: str = "") -> dict[str, Any]:
-        """One ESearch call, retried on 429, 5xx, transport errors and garbled bodies."""
+        """One ESearch call."""
         params = {**self._params, "term": term, "retmax": str(retmax)}
         if sort:
             params["sort"] = sort
         url = f"{ESEARCH_URL}?{urllib.parse.urlencode(params)}"
+        return self._request(url, _parse, "ESearch", hint_400=" (an invalid NCBI API key causes this)")
+
+    def _request(
+        self,
+        url: str,
+        parse: Callable[[bytes], Any],
+        service: str,
+        *,
+        hint_400: str = "",
+        limiter: MinIntervalLimiter | NullLimiter | None = None,
+    ) -> Any:
+        """One paced NCBI call, retried on 429, 5xx, transport errors and garbled bodies."""
         total = self.retries + 1
         for attempt in range(total):
-            self.limiter.acquire(sleep=self._sleep)
+            (limiter or self.limiter).acquire(sleep=self._sleep)
             try:
-                return _parse(self._http_get(url, timeout=self.timeout))
+                return parse(self._http_get(url, timeout=self.timeout))
             except DownloadError as exc:
                 if not exc.retryable or attempt == total - 1:
-                    hint = ""
-                    if isinstance(exc, HTTPStatusError) and exc.status_code == 400:
-                        hint = " (an invalid NCBI API key causes this)"
-                    raise SearchError(f"NCBI ESearch failed: {exc}{hint}") from exc
+                    bad_request = isinstance(exc, HTTPStatusError) and exc.status_code == 400
+                    hint = hint_400 if bad_request else ""
+                    raise SearchError(f"NCBI {service} failed: {exc}{hint}") from exc
                 delay = random.uniform(0.0, min(self.backoff_cap, self.backoff_base * (2**attempt)))
                 retry_after = getattr(exc, "retry_after", None)
                 if retry_after is not None:

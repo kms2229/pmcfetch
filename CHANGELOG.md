@@ -4,6 +4,44 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-24
+
+### Added
+
+- `pmcfetch download` accepts PubMed ids (`PMID:36915464`) and DOIs as well as
+  PMC ids, in corpus files or typed on the command line
+  (`pmcfetch download PMC10007932 10.1186/cc6800 --out pdfs/`). Ids with no copy
+  in PMC count as failures and go to the failure log with the reason.
+- `--id-type pmid` reads bare numbers as PubMed ids, and `--id-type title` reads
+  lines as exact article titles. Bare numbers are still PMC ids by default. A
+  title can also be marked `title:...`, as failure logs do.
+- `--name TEMPLATE` for `download` and `search` names files from `{pmcid}`,
+  `{pmid}`, `{doi}`, `{year}` and `{title}`. Papers that share a name each keep
+  their own file.
+- `pmcfetch info ID...` shows a paper's title, PubMed id, DOI, year, licence,
+  retraction status and whether it has a PDF, with `--json` for scripts.
+- From Python: `IdResolver`, `load_ids()`, `parse_id()`, `FileNamer`,
+  `ArticleInfo` and `S3OpenAccessClient.info()`.
+
+### Changed
+
+- PubMed ids and DOIs in a corpus file are now downloaded instead of skipped. In
+  Python they moved from `LoadResult.skipped` to the new `LoadResult.pending`,
+  and `LoadResult.entries()` lists them with the records in corpus order.
+- `pmcfetch namespaces` counts them too, and so does `--task-id`. In a corpus
+  where a namespace holds only PubMed ids or DOIs, task numbers can shift; pass
+  `--namespaces` to fix their order.
+
+### Fixed
+
+- `pmcfetch download` exits `2` when every entry in a corpus file is unusable. It
+  used to say there was nothing to do and exit `0`. An empty file still does.
+- A corpus file saved with a byte-order mark, as Excel and Notepad do, loads
+  normally. A `.txt` list used to lose its first id.
+- A corpus file that is not UTF-8 exits `2` with a message instead of a traceback.
+- Output sent to a file on Windows no longer stops the run at a letter its
+  encoding lacks. "β" is written as `\u03b2`.
+
 ## [0.2.1] - 2026-10-28
 
 ### Changed
@@ -66,6 +104,7 @@ First release.
 - `pmcfetch namespaces` summarises a corpus file, and `--task-id` (defaulting to
   `$SGE_TASK_ID`) selects a namespace in HPC array jobs.
 
+[0.3.0]: https://github.com/kms2229/pmcfetch/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/kms2229/pmcfetch/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/kms2229/pmcfetch/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/kms2229/pmcfetch/compare/v0.1.0...v0.1.1

@@ -88,6 +88,87 @@ class FakeESearch:
         ).encode()
 
 
+class FakeNCBI:
+    """Scripted ID Converter, plus ESearch and ESummary for titles, with the real services' limits.
+
+    The ID Converter takes at most 200 ids of one type, splits them at every comma
+    and space, leaves out repeats, and answers HTTP 400 for the whole request when
+    one id or the email is malformed, repeating every id in that answer.
+
+    ESearch finds the *titles* (uid -> title) that contain each phrase. Like the
+    real index it splits "MoS2" in two, so the phrase "MoS2" finds nothing.
+    """
+
+    def __init__(self, *, pmids=None, dois=None, titles=None, fail_first=(), malformed=()):
+        self.known = {"pmid": dict(pmids or {}), "doi": dict(dois or {})}
+        self.titles = {str(uid): title for uid, title in (titles or {}).items()}
+        self.failures = list(fail_first)
+        self.malformed = set(malformed)
+        self.calls: list[dict[str, str]] = []
+
+    @staticmethod
+    def _bad_request(message, code, params):
+        from pmcfetch.errors import HTTPStatusError
+
+        answer = {
+            "status": "error",
+            "errors": [{"message": message, "code": code}],
+            "request": {"ids": params["ids"].split(","), "echo": urllib.parse.urlencode(params)},
+        }
+        return HTTPStatusError(400, body=json.dumps(answer).encode())
+
+    def __call__(self, url: str, *, timeout: float = 0.0) -> bytes:  # noqa: ARG002
+        parts = urllib.parse.urlsplit(url)
+        params = dict(urllib.parse.parse_qsl(parts.query))
+        self.calls.append(params)
+        if self.failures:
+            item = self.failures.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            if item is not None:  # None lets one request through
+                return item
+        if "esearch" in parts.path:
+            return self._esearch(params)
+        if "esummary" in parts.path:
+            found = {uid: {"uid": uid, "title": self.titles[uid]} for uid in params["id"].split(",")}
+            return json.dumps({"result": {"uids": list(found), **found}}).encode()
+
+        assert len(url) < 13_000, "the real service answers HTTP 414"
+        kind, ids = params["idtype"], re.split(r"[,\s]", params["ids"])
+        if "@" not in params.get("email", "@"):
+            raise self._bad_request("email: Enter a valid email address.", "invalid", params)
+        if len(ids) > 200:
+            raise self._bad_request("Your maximum number of identifiers is 200.", "invalid", params)
+        shape = r"[0-9]+" if kind == "pmid" else r"10\.[0-9]+/\S+"
+        if any(i in self.malformed or not re.fullmatch(shape, i) for i in ids):
+            raise self._bad_request("not matching known patterns", "parse_error", params)
+        records = []
+        for i in dict.fromkeys(ids):
+            pmcid = self.known[kind].get(i)
+            missing = {"status": "error", "errmsg": "Identifier not found in PMC"}
+            records.append({"requested-id": i, **({"pmcid": pmcid} if pmcid else missing)})
+        return json.dumps({"status": "ok", "records": records}).encode()
+
+    def _esearch(self, params):
+        # A quote would end the phrase early and "*" is a wildcard, so neither may get this far.
+        assert re.fullmatch(r'"[\w ]+"\[Title\]( AND "[\w ]+"\[Title\])*', params["term"]), params["term"]
+        phrases = [f" {p.lower()} " for p in re.findall(r'"([^"]*)"', params["term"])]
+        hits = []
+        for uid, title in self.titles.items():
+            index = " ".join(re.findall(r"[^\W\d_]+|\d+", title.lower()))
+            if all(phrase in f" {index} " for phrase in phrases):
+                hits.append(uid)
+        result = {"count": str(len(hits)), "idlist": hits[: int(params["retmax"])]}
+        return json.dumps({"esearchresult": result}).encode()
+
+
+@pytest.fixture(autouse=True)
+def _clean_environment(monkeypatch):
+    """Settings pmcfetch reads from the environment, which a cluster job or a user may have set."""
+    for var in ("NCBI_API_KEY", "NCBI_EMAIL", "SGE_TASK_ID"):
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.fixture
 def fake_pdf() -> bytes:
     return pdf_bytes()

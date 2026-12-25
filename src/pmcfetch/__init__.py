@@ -8,9 +8,10 @@ and it is the access route PMC sanctions for systematic retrieval.
 care about. This package fills that gap: give it a list of PMC ids and it
 resolves each article's version, picks the article PDF (not the publisher's
 supplementary PDFs sitting in the same prefix), and writes the results with
-resume, retries, atomic writes, and per-namespace layout. Or start from a
-keyword search: :class:`PMCSearch` counts the matching open-access articles
-before anything is downloaded.
+resume, retries, atomic writes, and per-namespace layout. :class:`IdResolver`
+turns PubMed ids, DOIs and titles into PMC ids first. Or start from a keyword
+search: :class:`PMCSearch` counts the matching open-access articles before
+anything is downloaded.
 
 Zero third-party dependencies.
 
@@ -24,8 +25,9 @@ Zero third-party dependencies.
 
 from __future__ import annotations
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
+from pmcfetch.article import ArticleInfo
 from pmcfetch.batch import (
     BatchReport,
     DownloadResult,
@@ -45,8 +47,17 @@ from pmcfetch.errors import (
     SearchError,
     TransportError,
 )
-from pmcfetch.ids import normalize_pmcid, try_normalize_pmcid
-from pmcfetch.manifest import CorpusRecord, LoadResult, iter_records, load_records, save_records
+from pmcfetch.ids import ArticleId, normalize_pmcid, parse_id, try_normalize_pmcid
+from pmcfetch.manifest import (
+    CorpusRecord,
+    LoadResult,
+    PendingRecord,
+    iter_records,
+    load_ids,
+    load_records,
+    save_records,
+)
+from pmcfetch.naming import FileNamer, NameTemplateError
 from pmcfetch.pdf import DEFAULT_MIN_PDF_BYTES, DEFAULT_TIMEOUT, PdfSource, is_pdf
 from pmcfetch.ratelimit import MinIntervalLimiter, NullLimiter
 from pmcfetch.s3source import (
@@ -60,17 +71,23 @@ from pmcfetch.s3source import (
     resolve_latest_version,
 )
 from pmcfetch.search import PMCSearch, SearchSummary
+from pmcfetch.idconv import IdResolver, Lookup, Resolution
 
 __all__ = [
     "__version__",
     # search
     "PMCSearch",
     "SearchSummary",
+    # id lookup
+    "IdResolver",
+    "Lookup",
+    "Resolution",
     # source
     "S3OpenAccessClient",
     "OA_BUCKET",
     "OA_BASE_URL",
     "ArticleVersion",
+    "ArticleInfo",
     "list_article_versions",
     "resolve_latest_version",
     # batch
@@ -82,13 +99,18 @@ __all__ = [
     "FailureLog",
     "target_path",
     "write_pdf_atomic",
+    "FileNamer",
     # manifest
     "load_records",
+    "load_ids",
     "save_records",
     "iter_records",
     "CorpusRecord",
+    "PendingRecord",
     "LoadResult",
     # ids
+    "ArticleId",
+    "parse_id",
     "normalize_pmcid",
     "try_normalize_pmcid",
     # pdf / pacing
@@ -106,6 +128,7 @@ __all__ = [
     "PDFNotAvailableError",
     "ArticleNotInOASubsetError",
     "InvalidPMCIDError",
+    "NameTemplateError",
     "TransportError",
     "SearchError",
 ]

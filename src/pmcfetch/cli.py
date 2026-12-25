@@ -3,22 +3,73 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import io
 import json
 import os
+import re
 import shlex
 import sys
+from collections import Counter
 from pathlib import Path
-from typing import TextIO
+from typing import Mapping, Sequence, TextIO
 
 from pmcfetch import __version__
+from pmcfetch.article import ArticleInfo
 from pmcfetch.batch import BatchReport, DownloadResult, FailureLog, Outcome, download_many, target_path
 from pmcfetch.pdf import DEFAULT_MIN_PDF_BYTES, DEFAULT_TIMEOUT
 from pmcfetch.errors import PMCFetchError
-from pmcfetch.manifest import DEFAULT_NAMESPACE, CorpusRecord, load_records, save_records
+from pmcfetch.idconv import IdResolver, Lookup
+from pmcfetch.ids import ID_TYPES, ArticleId
+from pmcfetch.manifest import (
+    DEFAULT_NAMESPACE,
+    CorpusRecord,
+    LoadResult,
+    PendingRecord,
+    load_ids,
+    load_records,
+    save_records,
+)
+from pmcfetch.naming import FileNamer, NameTemplateError
 from pmcfetch.ratelimit import MinIntervalLimiter, NullLimiter
 from pmcfetch.search import MAX_IDS_PER_QUERY, SORTS, PMCSearch
 
 ALL = "all"
+
+
+def _name_arg(text: str) -> FileNamer:
+    try:
+        return FileNamer(text)
+    except NameTemplateError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _add_request_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--retries", type=int, default=4, help="Retries per article (default 4)")
+    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-request timeout")
+
+
+def _add_ncbi_options(p: argparse.ArgumentParser) -> None:
+    """Options for every command that asks NCBI something."""
+    p.add_argument(
+        "--api-key",
+        default=None,
+        help="NCBI API key, raising NCBI's limit from 3 to 10 requests/s (default $NCBI_API_KEY)",
+    )
+    p.add_argument("--email", default=None, help="Contact email sent to NCBI (default $NCBI_EMAIL)")
+
+
+def _add_id_type_option(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--id-type",
+        choices=ID_TYPES,
+        default="pmcid",
+        help=(
+            "How to read ids that do not say what they are: bare numbers are PMC ids (the default) "
+            "or, with 'pmid', PubMed ids; with 'title', any other text is an exact article title. "
+            "PMC..., PMID:..., title:... and DOIs are always recognised"
+        ),
+    )
 
 
 def _add_fetch_options(p: argparse.ArgumentParser) -> None:
@@ -39,11 +90,20 @@ def _add_fetch_options(p: argparse.ArgumentParser) -> None:
         default=0.2,
         help="Extra random spacing per request, seconds (only applies with --rps > 0)",
     )
-    p.add_argument("--retries", type=int, default=4, help="Retries per article (default 4)")
-    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-request timeout")
+    _add_request_options(p)
     p.add_argument("--min-bytes", type=int, default=DEFAULT_MIN_PDF_BYTES, help="Minimum PDF size")
     p.add_argument("--overwrite", action="store_true", help="Re-download files already on disk")
     p.add_argument("--flat", action="store_true", help="Write all PDFs into --out, no subfolders")
+    p.add_argument(
+        "--name",
+        metavar="TEMPLATE",
+        type=_name_arg,
+        default=None,
+        help=(
+            "Name files from paper details, e.g. '{year} {title}'. Fields: {pmcid}, {pmid}, {doi}, "
+            "{year}, {title}. Reads each paper's metadata first, even for files already on disk"
+        ),
+    )
     p.add_argument(
         "--no-verify-existing",
         action="store_true",
@@ -80,13 +140,19 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"pmcfetch {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    dl = sub.add_parser("download", help="Download PDFs listed in a corpus file")
-    dl.add_argument("--corpus", required=True, help="Corpus JSON (or .txt id list)")
+    dl = sub.add_parser("download", help="Download PDFs by id, or listed in a corpus file")
+    dl.add_argument(
+        "ids",
+        nargs="*",
+        metavar="ID",
+        help="PMC ids, PMID:<n> or DOIs to download, instead of --corpus",
+    )
+    dl.add_argument("--corpus", default=None, help="Corpus JSON (or .txt id list)")
     dl.add_argument("--out", required=True, help="Output root directory")
     dl.add_argument(
         "--namespace",
         default=None,
-        help="Only download this namespace (e.g. cardiology)",
+        help="Only download this namespace (e.g. cardiology); with IDs, the subfolder for them",
     )
     dl.add_argument(
         "--namespaces",
@@ -99,6 +165,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="1-based array index selecting a namespace (defaults to $SGE_TASK_ID)",
     )
+    _add_id_type_option(dl)
+    _add_ncbi_options(dl)
     _add_fetch_options(dl)
     dl.add_argument("--limit", type=int, default=0, help="Stop after N articles (0 = all)")
     dl.add_argument("--dry-run", action="store_true", help="List what would be fetched, then exit")
@@ -143,13 +211,15 @@ def _build_parser() -> argparse.ArgumentParser:
             "Without --download, every match is saved and none downloaded"
         ),
     )
-    se.add_argument(
-        "--api-key",
-        default=None,
-        help="NCBI API key, raising NCBI's limit from 3 to 10 requests/s (default $NCBI_API_KEY)",
-    )
-    se.add_argument("--email", default=None, help="Contact email sent to NCBI (default $NCBI_EMAIL)")
+    _add_ncbi_options(se)
     _add_fetch_options(se)
+
+    info = sub.add_parser("info", help="Show the details of articles: title, year, licence, retraction, PDF")
+    info.add_argument("ids", nargs="+", metavar="ID", help="PMC ids, PMID:<n> or DOIs")
+    _add_id_type_option(info)
+    _add_ncbi_options(info)
+    _add_request_options(info)
+    info.add_argument("--json", action="store_true", help="Print a JSON list, one object per article")
 
     ns = sub.add_parser("namespaces", help="Show namespace counts in a corpus file")
     ns.add_argument("--corpus", required=True)
@@ -189,15 +259,15 @@ def _build_limiter(rps: float, jitter: float) -> MinIntervalLimiter | NullLimite
 
 def _cmd_namespaces(args: argparse.Namespace) -> int:
     loaded = load_records(args.corpus)
-    groups = loaded.namespaces
+    counts = Counter(e.namespace for e in loaded.entries())
     if args.json:
-        print(json.dumps({k: len(v) for k, v in groups.items()}, indent=2))
+        print(json.dumps(dict(counts), indent=2))
         return 0
-    width = max((len(k) for k in groups), default=9)
+    width = max((len(k) for k in counts), default=9)
     print(f"{'namespace'.ljust(width)}  count")
-    for name, ids in sorted(groups.items(), key=lambda kv: -len(kv[1])):
-        print(f"{name.ljust(width)}  {len(ids)}")
-    print(f"{'TOTAL'.ljust(width)}  {len(loaded.records)}")
+    for name, n in counts.most_common():
+        print(f"{name.ljust(width)}  {n}")
+    print(f"{'TOTAL'.ljust(width)}  {counts.total()}")
     if loaded.skipped:
         print(f"\nskipped {len(loaded.skipped)} unparseable key(s), e.g. {loaded.skipped[:3]}")
     return 0
@@ -213,9 +283,15 @@ def _run_downloads(
     args: argparse.Namespace,
     label: str,
     extra: dict | None = None,
+    not_found: Sequence[Lookup] = (),
+    sources: Mapping[str, ArticleId] | None = None,
 ) -> int:
-    """Download *records* with the shared fetch options and print the summary."""
-    if not records:
+    """Download *records* with the shared fetch options and print the summary.
+
+    *not_found* ids count as failures. *sources* says which id a record was
+    looked up from, so progress lines can name the id the user gave.
+    """
+    if not records and not not_found:
         print("[pmcfetch] nothing to do", file=sys.stderr)
         if args.json:
             print(json.dumps({**(extra or {}), "namespace": label, **BatchReport([]).as_dict()}, indent=2))
@@ -233,8 +309,22 @@ def _run_downloads(
             Outcome.SKIPPED: "skip",
             Outcome.FAILED: "FAIL",
         }[res.outcome]
-        suffix = f"  {res.reason}" if res.outcome is Outcome.FAILED else ""
+        source = (sources or {}).get(res.pmcid)
+        suffix = f" ({source})" if source else ""
+        if res.outcome is Outcome.FAILED:
+            suffix += f"  {res.reason}"
+        elif args.name and res.path:
+            suffix += f"  {res.path.name}"
         print(f"[{i}/{total}] {mark} {res.pmcid}{suffix}", file=out, flush=True)
+
+    unresolved = [
+        DownloadResult(str(n.id), Outcome.FAILED, reason=f"IdLookup: {n.reason}") for n in not_found
+    ]
+    total = len(unresolved) + len(records)
+    for i, res in enumerate(unresolved, start=1):
+        if failure_log:
+            failure_log.record(res.pmcid, res.reason)
+        _progress(res, i, total)
 
     from pmcfetch.s3source import S3OpenAccessClient
 
@@ -253,8 +343,10 @@ def _run_downloads(
             verify_existing=not args.no_verify_existing,
             min_pdf_bytes=args.min_bytes,
             failure_log=failure_log,
-            progress=_progress,
+            namer=args.name,
+            progress=lambda res, i, _n: _progress(res, len(unresolved) + i, total),
         )
+    report.results[:0] = unresolved
 
     if args.json:
         print(json.dumps({**(extra or {}), "namespace": label, **report.as_dict()}, indent=2))
@@ -269,36 +361,158 @@ def _run_downloads(
     return 1 if report.failed else 0
 
 
-def _cmd_download(args: argparse.Namespace) -> int:
-    loaded = load_records(args.corpus)
-    if loaded.skipped and not args.quiet:
-        print(
-            f"[pmcfetch] skipped {len(loaded.skipped)} unparseable key(s)",
-            file=sys.stderr,
-        )
+def _ncbi(args: argparse.Namespace) -> PMCSearch:
+    """An NCBI client with the command's settings."""
+    return PMCSearch(
+        api_key=args.api_key or os.environ.get("NCBI_API_KEY") or None,
+        email=args.email or os.environ.get("NCBI_EMAIL") or None,
+        timeout=args.timeout,
+        retries=args.retries,
+    )
 
-    namespace = _resolve_namespace(args, sorted(loaded.namespaces))
-    records = loaded.for_namespace(namespace)
+
+def _load_typed_ids(args: argparse.Namespace, namespace: str = DEFAULT_NAMESPACE) -> LoadResult:
+    """Ids given on the command line. Unlike in a corpus file, a bad one is an error."""
+    loaded = load_ids(args.ids, default_namespace=namespace, id_type=args.id_type)
+    if loaded.skipped:
+        raise PMCFetchError(
+            f"not a PMC id, PMID:<n> or DOI: {', '.join(map(repr, loaded.skipped))} "
+            "(for article titles, add --id-type title)"
+        )
+    return loaded
+
+
+def _cmd_download(args: argparse.Namespace) -> int:
+    if bool(args.ids) == bool(args.corpus):
+        raise PMCFetchError("download needs either ids or --corpus FILE" + (", not both" if args.ids else ""))
+
+    if args.ids and args.task_id is not None:
+        raise PMCFetchError("--task-id picks a namespace from a corpus file, so it needs --corpus")
+
+    if args.ids:
+        # The namespace only names the subfolder here, and $SGE_TASK_ID has nothing to pick from.
+        namespace = str(args.namespace or "").strip() or None
+        loaded = _load_typed_ids(args, namespace or DEFAULT_NAMESPACE)
+        origin = "ids=command line"
+    else:
+        loaded = load_records(args.corpus, id_type=args.id_type)
+        if loaded.skipped and not args.quiet:
+            print(
+                f"[pmcfetch] skipped {len(loaded.skipped)} unparseable key(s)",
+                file=sys.stderr,
+            )
+        if loaded.skipped and not loaded.entries():
+            raise PMCFetchError(
+                f"no usable ids in {args.corpus}, e.g. {loaded.skipped[0]!r} is not a PMC id, PMID:<n> "
+                "or DOI (for article titles, add --id-type title)"
+            )
+        namespace = _resolve_namespace(args, sorted({e.namespace for e in loaded.entries()}))
+        origin = f"corpus={args.corpus}"
+
+    entries = loaded.entries(namespace)
     if args.limit and args.limit > 0:
-        records = records[: args.limit]
+        entries = entries[: args.limit]
 
     label = namespace or "ALL"
     if not args.quiet:
-        print(f"[pmcfetch] corpus={args.corpus} namespace={label} n={len(records)}", file=_text_out(args))
+        print(f"[pmcfetch] {origin} namespace={label} n={len(entries)}", file=_text_out(args))
 
     if args.dry_run:
-        if args.json:
-            plan = [{"pmcid": rec.pmcid, "namespace": rec.namespace} for rec in records]
-            summary = {"namespace": label, "dry_run": True, "total": len(records), "would_fetch": plan}
-            print(json.dumps(summary, indent=2))
-            return 0
-        for rec in records[:20]:
-            print(f"  would fetch {rec.pmcid}  -> {rec.namespace}/")
-        if len(records) > 20:
-            print(f"  ... and {len(records) - 20} more")
-        return 0
+        return _dry_run(entries, args, label)
 
-    return _run_downloads(records, args, label)
+    pending = sum(1 for e in entries if isinstance(e, PendingRecord))
+    if not pending:
+        return _run_downloads([e for e in entries if isinstance(e, CorpusRecord)], args, label)
+
+    def _lookup_progress(done: int, total: int) -> None:
+        if not args.quiet:
+            print(f"[pmcfetch] looking up ids: {done:,}/{total:,}", file=sys.stderr, flush=True)
+
+    found = IdResolver(_ncbi(args)).resolve(entries, progress=_lookup_progress)
+    if not args.quiet:
+        n_found = pending - len(found.failures)
+        print(f"[pmcfetch] found a PMC id for {n_found:,} of {pending:,} id(s)", file=_text_out(args))
+    return _run_downloads(found.records, args, label, not_found=found.failures, sources=found.sources)
+
+
+def _dry_run(entries: list[CorpusRecord | PendingRecord], args: argparse.Namespace, label: str) -> int:
+    """Say what would be fetched. Makes no requests, so ids needing a lookup stay as given."""
+    if args.json:
+        plan = [
+            {"pmcid": None, "lookup": str(e.id), "namespace": e.namespace}
+            if isinstance(e, PendingRecord)
+            else {"pmcid": e.pmcid, "namespace": e.namespace}
+            for e in entries
+        ]
+        summary = {"namespace": label, "dry_run": True, "total": len(entries), "would_fetch": plan}
+        print(json.dumps(summary, indent=2))
+        return 0
+    for e in entries[:20]:
+        what = f"look up {e.id}" if isinstance(e, PendingRecord) else f"fetch {e.pmcid}"
+        print(f"  would {what}  -> {e.namespace}/")
+    if len(entries) > 20:
+        print(f"  ... and {len(entries) - 20} more")
+    return 0
+
+
+def _retraction(info: ArticleInfo) -> str:
+    """PMC's flag misses many retracted papers, so never say "no" under a title that says "RETRACTED"."""
+    if info.is_retracted:
+        return "YES"
+    if re.match(r"\W*retracted\b", info.title or "", re.IGNORECASE):
+        return "not flagged by PMC, but the title says so"
+    return "no"
+
+
+def _print_info(info: ArticleInfo) -> None:
+    rows = [
+        ("title", info.title or "unknown"),
+        ("PMID", info.pmid or "none"),
+        ("DOI", info.doi or "none"),
+        ("year", info.year or "unknown"),
+        ("licence", info.license_code or "unknown"),
+        ("retracted", _retraction(info)),
+        ("PDF", "yes" if info.has_pdf else "no (XML and text only)"),
+    ]
+    print(info.pmcid)
+    for name, value in rows:
+        print(f"  {name + ':':<11}{value}")
+
+
+def _cmd_info(args: argparse.Namespace) -> int:
+    from pmcfetch.s3source import S3OpenAccessClient
+
+    entries = _load_typed_ids(args).entries()
+    pending = [e.id for e in entries if isinstance(e, PendingRecord)]
+    found = IdResolver(_ncbi(args)).lookup(pending) if pending else {}
+
+    out: list[dict] = []
+    failed = 0
+    with S3OpenAccessClient(timeout=args.timeout, retries=args.retries) as client:
+        for entry in entries:
+            given, reason = entry.source_key, ""  # as typed, so scripts can match results to ids
+            if isinstance(entry, PendingRecord):
+                pmcid, reason = found[entry.id].pmcid, found[entry.id].reason
+            else:
+                pmcid = entry.pmcid
+            if pmcid:
+                try:
+                    info = client.info(pmcid)
+                except PMCFetchError as exc:
+                    reason = str(exc)
+                except Exception as exc:  # noqa: BLE001 - garbled metadata must not hide the other papers
+                    reason = f"unreadable metadata ({exc.__class__.__name__}: {exc})"
+                else:
+                    out.append({"id": given, **dataclasses.asdict(info)})
+                    if not args.json:
+                        _print_info(info)
+                    continue
+            failed += 1
+            out.append({"id": given, "error": reason})
+            print(f"pmcfetch: {given}: {reason}", file=sys.stderr)
+    if args.json:
+        print(json.dumps(out, indent=2))
+    return 1 if failed else 0
 
 
 def _interactive() -> bool:
@@ -321,12 +535,7 @@ def _ask_amount(count: int) -> int | str:
 
 
 def _cmd_search(args: argparse.Namespace) -> int:
-    search = PMCSearch(
-        api_key=args.api_key or os.environ.get("NCBI_API_KEY") or None,
-        email=args.email or os.environ.get("NCBI_EMAIL") or None,
-        timeout=args.timeout,
-        retries=args.retries,
-    )
+    search = _ncbi(args)
     summary = search.summarize(args.query)
     info = {
         "query": summary.query,
@@ -381,6 +590,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
             print(f"[pmcfetch] saved {len(records):,} id(s) to {path}")
             if save_only and records:
                 cmd = f"pmcfetch download --corpus {shlex.quote(str(path))} --out {shlex.quote(args.out)}"
+                cmd += f" --name {shlex.quote(args.name.template)}" if args.name else ""
                 print(f"[pmcfetch] to download them: {cmd}")
     if save_only or not records:
         if args.json:
@@ -394,15 +604,24 @@ def _cmd_search(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        # Titles and file names hold letters that redirected output on Windows cannot
+        # encode. Escape those rather than stop in the middle of a run.
+        sys.stdout.reconfigure(errors="backslashreplace")
     try:
         if args.command == "download":
             return _cmd_download(args)
         if args.command == "search":
             return _cmd_search(args)
+        if args.command == "info":
+            return _cmd_info(args)
         if args.command == "namespaces":
             return _cmd_namespaces(args)
     except PMCFetchError as exc:
         print(f"pmcfetch: {exc}", file=sys.stderr)
+        return 2
+    except UnicodeDecodeError as exc:
+        print(f"pmcfetch: corpus file is not UTF-8 text: {exc}", file=sys.stderr)
         return 2
     except json.JSONDecodeError as exc:
         print(f"pmcfetch: corpus file is not valid JSON: {exc}", file=sys.stderr)

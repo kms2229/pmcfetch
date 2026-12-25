@@ -216,3 +216,64 @@ def test_plugs_into_the_shared_batch_runner(tmp_path):
 def test_context_manager():
     with client_with({}) as c:
         assert c is not None
+
+
+def test_info_is_typed_metadata():
+    meta = {
+        "pmcid": "PMC1",
+        "version": 2,
+        "pmid": 36915464,
+        "doi": None,
+        "title": "N  \u03b1 -acetyl",
+        "citation": "J Test. 2023 Feb 22;14(1):302\u201311.",
+        "license_code": "CC BY",
+        "is_retracted": True,
+        "pdf_url": "s3://pmc-oa-opendata/PMC1.2/PMC1.2.pdf?md5=35af961f6ed2ef2ed7a8bc63ee9d7870",
+    }
+    c = client_with({
+        "list-type=2": listing("PMC1.2/PMC1.2.json"),
+        "PMC1.2.json": json.dumps(meta).encode(),
+    })
+    info = c.info("1")
+    assert (info.pmcid, info.version, info.pmid, info.doi) == ("PMC1", 2, "36915464", None)
+    assert (info.title, info.year, info.license_code) == ("N \u03b1 -acetyl", 2023, "CC BY")
+    assert (info.is_retracted, info.has_pdf) == (True, True)
+    assert info.pdf_md5 == "35af961f6ed2ef2ed7a8bc63ee9d7870"
+
+
+@pytest.mark.parametrize(
+    "citation,year",
+    [
+        ("Aging (Albany NY). 2020 Nov 8;12(21):22233\u201352. doi: 10.18632/aging.104161", 2020),
+        ("Edinb Med J. 1927 May;34(5).", 1927),
+        ("medRxiv. 2026 Nov 27:2026.11.25.26368912. Preprint. [Version 1]", 2026),
+        # The year PMC released it, not the year it was published.
+        ("Curr Biol. Author manuscript; Available in PMC 2024 Nov 18.", None),
+        (None, None),
+    ],
+)
+def test_year_comes_from_the_citation(citation, year):
+    from pmcfetch import ArticleInfo
+
+    info = ArticleInfo.from_metadata({"pmcid": "PMC1", "citation": citation, "pdf_url": None})
+    assert info.year == year
+    assert info.has_pdf is False
+
+
+@pytest.mark.parametrize("status,kept", [(400, 100_000), (503, 0)])
+def test_an_error_body_is_read_in_full_for_a_400_and_not_at_all_otherwise(monkeypatch, status, kept):
+    """NCBI explains a 400 there, at length. Reading any other could wait for a stalled server."""
+    import io
+    import urllib.error
+
+    from pmcfetch.s3source import _http_get
+
+    body = io.BytesIO(b"x" * 100_000)
+
+    def urlopen(req, timeout):
+        raise urllib.error.HTTPError(req.full_url, status, "Nope", Message(), body)
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    with pytest.raises(HTTPStatusError) as exc:
+        _http_get("https://example.org", timeout=1)
+    assert (exc.value.status_code, len(exc.value.body), body.tell()) == (status, kept, kept)

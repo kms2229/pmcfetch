@@ -148,10 +148,20 @@ def test_exhausted_retries_raise_a_search_error():
         make(fake, retries=2).count("burn")
 
 
-def test_bad_api_key_is_explained():
-    fake = FakeESearch(UIDS, fail_first=[HTTPStatusError(400)])
+def test_a_bad_api_key_is_explained_but_not_blamed_for_everything():
+    fake = FakeESearch(UIDS, fail_first=[HTTPStatusError(400), HTTPStatusError(403)])
     with pytest.raises(SearchError, match="API key"):
         make(fake).count("burn")
+    with pytest.raises(SearchError, match="HTTP 403$"):
+        make(fake).count("burn")
+
+
+def test_requests_are_spaced_out_unless_told_otherwise():
+    slept = []
+    search = PMCSearch(http_get=FakeESearch(UIDS), sleep=slept.append)
+    search.count("burn")
+    search.count("scar")
+    assert len(slept) == 1 and slept[0] > 0.3
 
 
 def test_empty_query_and_unknown_sort_are_rejected():

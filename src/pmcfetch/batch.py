@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -10,9 +12,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
+from pmcfetch.article import ArticleInfo
 from pmcfetch.pdf import DEFAULT_MIN_PDF_BYTES, PdfSource, is_pdf
 from pmcfetch.errors import NotAPDFError
-from pmcfetch.manifest import CorpusRecord
+from pmcfetch.manifest import CorpusRecord, PendingRecord
+from pmcfetch.naming import FileNamer
 
 
 class Outcome(str, Enum):
@@ -124,12 +128,70 @@ def _already_complete(path: Path, *, min_bytes: int, verify_magic: bool) -> bool
         return False
 
 
-def write_pdf_atomic(path: Path, data: bytes) -> int:
+def _is_pdf_of(path: Path, info: ArticleInfo) -> bool:
+    """True when the PDF at *path* is this article's, by the id in its name or its checksum."""
+    if re.search(rf"{info.pmcid}(?!\d)", path.stem):
+        return True
+    if not info.pdf_md5:
+        return False
+    digest = hashlib.md5(usedforsecurity=False)
+    try:
+        with path.open("rb") as fh:
+            while chunk := fh.read(1 << 20):
+                digest.update(chunk)
+    except OSError:
+        return False
+    return digest.hexdigest() == info.pdf_md5
+
+
+def _named_path(
+    folder: Path, info: ArticleInfo, namer: FileNamer, *, min_bytes: int, verify_magic: bool
+) -> tuple[Path, bool]:
+    """Where *namer* puts this article, and whether its PDF is already there.
+
+    Two papers can share a title ("Book Reviews"), in one run or across runs. A
+    file not known to be this paper's is never skipped over or overwritten: the
+    paper gets its PMC id added to the name instead.
+    """
+    stem = namer.stem(info)
+    plain = folder / f"{stem}.pdf"
+    tagged = folder / f"{stem} {info.pmcid}.pdf"
+    for path in (plain, tagged):
+        complete = _already_complete(path, min_bytes=min_bytes, verify_magic=verify_magic)
+        if complete and _is_pdf_of(path, info):
+            return path, True
+    # Claim before looking: a paper sharing the name may be finishing right now.
+    if namer.claim(plain, info.pmcid) and (not plain.exists() or _is_pdf_of(plain, info)):
+        return plain, False
+    return tagged, False
+
+
+def _move_into_place(tmp: Path, path: Path, *, exclusive: bool) -> None:
+    """Rename *tmp* to *path*; with *exclusive*, raise ``FileExistsError`` if *path* exists."""
+    if exclusive:
+        try:
+            os.link(tmp, path)  # atomic, and unlike a rename it never replaces a file
+        except FileExistsError:
+            raise
+        except (OSError, AttributeError, NotImplementedError):
+            # No hard links here (exFAT, some network drives), so check and then rename.
+            if path.exists():
+                raise FileExistsError(path) from None
+        else:
+            tmp.unlink(missing_ok=True)
+            return
+    tmp.replace(path)
+
+
+def write_pdf_atomic(path: Path, data: bytes, *, exclusive: bool = False) -> int:
     """Write *data* via a ``.part`` file + rename.
 
     Writing straight to the target means an interrupted job (walltime kill,
     node eviction) leaves a truncated file that a size-based resume check then
     treats as complete forever. A write that fails removes its ``.part`` file.
+
+    With *exclusive*, an existing *path* raises ``FileExistsError`` instead of
+    being replaced. Two processes can still collide on a disk without hard links.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     # Unique per writer, so two threads handed the same record cannot interleave.
@@ -139,7 +201,7 @@ def write_pdf_atomic(path: Path, data: bytes) -> int:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        tmp.replace(path)
+        _move_into_place(tmp, path, exclusive=exclusive)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -168,19 +230,34 @@ def download_one(
     verify_existing: bool = True,
     min_pdf_bytes: int = DEFAULT_MIN_PDF_BYTES,
     failure_log: FailureLog | None = None,
+    namer: FileNamer | None = None,
 ) -> DownloadResult:
-    """Fetch one article to disk. Never raises for expected download failures."""
-    path = target_path(dest_root, record, by_namespace=by_namespace)
+    """Fetch one article to disk. Never raises for expected download failures.
 
-    if not overwrite and _already_complete(
-        path, min_bytes=min_pdf_bytes, verify_magic=verify_existing
-    ):
-        return DownloadResult(record.pmcid, Outcome.SKIPPED, path=path, reason="already_present")
+    With *namer*, the file name comes from the article's details, so *client*
+    also needs ``metadata(pmcid)``, and it is asked even for files already on disk.
+    """
 
     def _failed(reason: str) -> DownloadResult:
         if failure_log:
             failure_log.record(record.pmcid, reason)
         return DownloadResult(record.pmcid, Outcome.FAILED, reason=reason)
+
+    path = target_path(dest_root, record, by_namespace=by_namespace)
+    if namer is None:
+        present = _already_complete(path, min_bytes=min_pdf_bytes, verify_magic=verify_existing)
+    else:
+        folder = path.parent
+        try:
+            info = ArticleInfo.from_metadata(client.metadata(record.pmcid))  # type: ignore[attr-defined]
+            path, present = _named_path(
+                folder, info, namer, min_bytes=min_pdf_bytes, verify_magic=verify_existing
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad paper must not kill the batch
+            return _failed(f"{exc.__class__.__name__}: {exc}")
+
+    if present and not overwrite:
+        return DownloadResult(record.pmcid, Outcome.SKIPPED, path=path, reason="already_present")
 
     try:
         data = client.fetch_pdf(record.pmcid)
@@ -189,7 +266,17 @@ def download_one(
         return _failed(f"{exc.__class__.__name__}: {exc}")
 
     try:
-        n = write_pdf_atomic(path, data)
+        try:
+            n = write_pdf_atomic(path, data, exclusive=namer is not None)
+        except FileExistsError:
+            if namer is None:
+                raise
+            # This paper's own file is there to be replaced, or another run saved a
+            # paper under this name since we looked. Look again to tell which.
+            path, _ = _named_path(
+                folder, info, namer, min_bytes=min_pdf_bytes, verify_magic=verify_existing
+            )
+            n = write_pdf_atomic(path, data)
     except OSError as exc:
         return _failed(f"WriteError: {exc}")
 
@@ -207,6 +294,7 @@ def download_many(
     verify_existing: bool = True,
     min_pdf_bytes: int = DEFAULT_MIN_PDF_BYTES,
     failure_log: FailureLog | None = None,
+    namer: FileNamer | None = None,
     progress: Callable[[DownloadResult, int, int], None] | None = None,
 ) -> BatchReport:
     """Download *records* concurrently.
@@ -215,11 +303,16 @@ def download_many(
     raising ``workers`` increases parallelism of connection setup and disk I/O
     while the limiter still paces outbound requests.
 
+    *namer* names files from paper details instead of the PMC id; see
+    :func:`download_one`.
+
     *progress* runs on the calling thread as each record finishes. If it raises,
     or the batch is interrupted (Ctrl-C), queued records are cancelled and only
     the downloads already in flight are waited for.
     """
     items = list(records)
+    if any(isinstance(item, PendingRecord) for item in items):
+        raise TypeError("PubMed ids, DOIs and titles need looking up first: see pmcfetch.IdResolver")
     report = BatchReport()
     total = len(items)
     if total == 0:
@@ -238,6 +331,7 @@ def download_many(
                 verify_existing=verify_existing,
                 min_pdf_bytes=min_pdf_bytes,
                 failure_log=failure_log,
+                namer=namer,
             )
         except Exception as exc:  # noqa: BLE001 - defensive: one bad record must not kill the batch
             reason = f"{exc.__class__.__name__}: {exc}"

@@ -13,7 +13,7 @@ from pmcfetch.batch import (
     write_pdf_atomic,
 )
 from pmcfetch.errors import HTTPStatusError
-from pmcfetch.manifest import CorpusRecord
+from pmcfetch.manifest import CorpusRecord, load_ids
 
 
 def client_for(results):
@@ -163,6 +163,14 @@ def test_download_many_empty_input_is_a_noop(tmp_path):
     assert report.total == 0
 
 
+def test_ids_nobody_looked_up_are_refused_before_anything_is_fetched(tmp_path):
+    entries = load_ids(["PMC1", "PMID:7"]).entries()
+    source = client_for([pdf_bytes()])
+    with pytest.raises(TypeError, match="IdResolver"):
+        download_many(entries, tmp_path, client=source)
+    assert source.calls == []
+
+
 def test_download_many_concurrent_handles_mixed_results(tmp_path):
     n = 12
     recs = [CorpusRecord(f"PMC{i}", "ns") for i in range(1, n + 1)]
@@ -180,7 +188,7 @@ def test_download_many_concurrent_handles_mixed_results(tmp_path):
     assert report.total == n
     assert report.downloaded == 8
     assert report.failed == 4
-    assert len(list((tmp_path / "ns").glob("*.pdf"))) == 8
+    assert len(list((tmp_path / "ns").glob("PMC*"))) == 8
 
 
 def test_interrupt_cancels_queued_downloads_instead_of_draining_them(tmp_path):
@@ -204,3 +212,18 @@ def test_interrupt_cancels_queued_downloads_instead_of_draining_them(tmp_path):
         download_many(recs, tmp_path, client=source, workers=2, progress=interrupt)
     # The finished download plus the couple in flight, not all 60.
     assert source.calls < 10
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_an_exclusive_write_leaves_an_existing_file_alone(tmp_path, monkeypatch, hard_links):
+    def link(_src, _dst):
+        raise OSError(45, "Not supported")
+
+    if not hard_links:
+        monkeypatch.setattr("pmcfetch.batch.os.link", link)
+    dest = tmp_path / "PMC1.pdf"
+    assert write_pdf_atomic(dest, pdf_bytes(1200), exclusive=True) == 1200
+    with pytest.raises(FileExistsError):
+        write_pdf_atomic(dest, pdf_bytes(1300), exclusive=True)
+    assert len(dest.read_bytes()) == 1200
+    assert [p.name for p in tmp_path.glob("PMC*")] == ["PMC1.pdf"]  # and no .part file
